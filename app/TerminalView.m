@@ -378,25 +378,137 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 // implementing these makes a keyboard pop up when this view is first responder
 
+static unichar LRLatinCharForCyrillic(unichar uc) {
+    switch (uc) {
+        case 0x0439: case 0x0419: return 'q'; // й / Й
+        case 0x0446: case 0x0426: return 'w'; // ц / Ц
+        case 0x0443: case 0x0423: return 'e'; // у / У
+        case 0x043A: case 0x041A: return 'r'; // к / К
+        case 0x0435: case 0x0415: return 't'; // е / Е
+        case 0x043D: case 0x041D: return 'y'; // н / Н
+        case 0x0433: case 0x0413: return 'u'; // г / Г
+        case 0x0448: case 0x0428: return 'i'; // ш / Ш
+        case 0x0449: case 0x0429: return 'o'; // щ / Щ
+        case 0x0437: case 0x0417: return 'p'; // з / З
+        case 0x0445: case 0x0425: return '['; // х / Х
+        case 0x044A: case 0x042A: return ']'; // ъ / Ъ
+        case 0x0444: case 0x0424: return 'a'; // ф / Ф
+        case 0x044B: case 0x042B: return 's'; // ы / Ы
+        case 0x0432: case 0x0412: return 'd'; // в / В
+        case 0x0430: case 0x0410: return 'f'; // а / А
+        case 0x043F: case 0x041F: return 'g'; // п / П
+        case 0x0440: case 0x0420: return 'h'; // р / Р
+        case 0x043E: case 0x041E: return 'j'; // о / О
+        case 0x043B: case 0x041B: return 'k'; // л / Л
+        case 0x0434: case 0x0414: return 'l'; // д / Д
+        case 0x0436: case 0x0416: return ';'; // ж / Ж
+        case 0x044D: case 0x042D: return '\''; // э / Э
+        case 0x044F: case 0x042F: return 'z'; // я / Я
+        case 0x0447: case 0x0427: return 'x'; // ч / Ч
+        case 0x0441: case 0x0421: return 'c'; // с / С
+        case 0x043C: case 0x041C: return 'v'; // м / М
+        case 0x0438: case 0x0418: return 'b'; // и / И
+        case 0x0442: case 0x0422: return 'n'; // т / Т
+        case 0x044C: case 0x042C: return 'm'; // ь / Ь
+        case 0x0431: case 0x0411: return ','; // б / Б
+        case 0x044E: case 0x042E: return '.'; // ю / Ю
+        case 0x0451: case 0x0401: return '`'; // ё / Ё
+        default: return uc;
+    }
+}
+
+static const char *alphabet = "abcdefghijklmnopqrstuvwxyz";
+static const char *controlKeys = "abcdefghijklmnopqrstuvwxyz@^26-=[]\\ ";
+static const char *metaKeys = "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./";
+
+static BOOL LRControlByte(unichar uc, char *outByte) {
+    unichar mapped = LRLatinCharForCyrillic(uc);
+    if (mapped > 0x7f)
+        return NO;
+    char ch = (char) mapped;
+    if (isalpha((unsigned char)ch))
+        ch = (char) tolower((unsigned char)ch);
+    if (strchr(controlKeys, ch) == NULL)
+        return NO;
+    if (ch == ' ') ch = '\0';
+    if (ch == '2') ch = '@';
+    if (ch == '6') ch = '^';
+    if (ch != '\0')
+        ch = toupper((unsigned char)ch) ^ 0x40;
+    *outByte = ch;
+    return YES;
+}
+
+- (int)consumeModifierFlags {
+    int flags = 0;
+    UIButton *buttons[3] = { self.shiftKey, self.altKey, self.controlKey };
+    for (int i = 0; i < 3; i++) {
+        UIButton *btn = buttons[i];
+        if (!btn) continue;
+        BOOL active = btn.highlighted || btn.selected;
+        if (active) flags |= (1 << i);
+        if (!btn.highlighted && btn.selected) {
+            btn.selected = NO;
+            [btn sendActionsForControlEvents:UIControlEventValueChanged];
+        }
+    }
+    return flags;
+}
+
+- (void)sendRawText:(NSString *)text {
+    if (text.length == 0) return;
+    [self.terminal.webView evaluateJavaScript:@"exports.scrollToBottom?.()" completionHandler:nil];
+    [self.terminal sendInput:[text dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
+- (void)sendRawTextWithoutScroll:(NSString *)text {
+    if (text.length == 0) return;
+    [self.terminal sendInput:[text dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
 - (void)insertText:(NSString *)text {
     self.markedText = nil;
+    if (text.length == 0)
+        return;
 
     // Scroll to bottom on input (standard terminal behavior)
     [self.terminal.webView evaluateJavaScript:@"exports.scrollToBottom?.()" completionHandler:nil];
 
-    if (self.controlKey.highlighted)
-        self.controlKey.selected = YES;
-    if (self.controlKey.selected) {
-        if (!self.controlKey.highlighted)
-            self.controlKey.selected = NO;
-        if (text.length == 1)
-            return [self insertControlChar:[text characterAtIndex:0]];
+    int mods = [self consumeModifierFlags];
+    BOOL shift = (mods & 1) != 0;
+    BOOL alt = (mods & 2) != 0;
+    BOOL ctrl = (mods & 4) != 0;
+
+    if (ctrl && text.length == 1) {
+        char ctrlByte = 0;
+        if (LRControlByte([text characterAtIndex:0], &ctrlByte)) {
+            if (alt) {
+                char buf[2] = { '\x1b', ctrlByte };
+                [self.terminal sendInput:[NSData dataWithBytes:buf length:2]];
+            } else {
+                [self.terminal sendInput:[NSData dataWithBytes:&ctrlByte length:1]];
+            }
+            return;
+        }
+    }
+
+    if ((shift || alt) && ([text isEqualToString:@"\n"] || [text isEqualToString:@"\r"])) {
+        NSString *seq = (alt && shift) ? @"\x1b[13;4u" : (alt ? @"\x1b\r" : @"\x1b[13;2u");
+        [self.terminal sendInput:[seq dataUsingEncoding:NSUTF8StringEncoding]];
+        return;
     }
 
     text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"];
-    if (self.altKey.selected && text.length == 1) {
-        self.altKey.selected = NO;
-        [self.altKey sendActionsForControlEvents:UIControlEventValueChanged];
+    if ((ctrl || alt) && text.length == 1) {
+        unichar orig = [text characterAtIndex:0];
+        unichar mapped = LRLatinCharForCyrillic(orig);
+        if (mapped != orig && mapped <= 0x7f)
+            text = [NSString stringWithCharacters:&mapped length:1];
+    }
+    if (shift && text.length > 0) {
+        text = [text uppercaseString];
+    }
+    if (alt && text.length == 1) {
         text = [@"\x1b" stringByAppendingString:text];
     }
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
@@ -405,19 +517,22 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 - (void)insertControlChar:(char)ch {
     [self.terminal.webView evaluateJavaScript:@"exports.scrollToBottom?.()" completionHandler:nil];
-    if (strchr(controlKeys, ch) != NULL) {
-        if (ch == ' ') ch = '\0';
-        if (ch == '2') ch = '@';
-        if (ch == '6') ch = '^';
-        if (ch != '\0')
-            ch = toupper(ch) ^ 0x40;
-        [self.terminal sendInput:[NSData dataWithBytes:&ch length:1]];
+    char ctrlByte = 0;
+    if (LRControlByte((unsigned char)ch, &ctrlByte)) {
+        [self.terminal sendInput:[NSData dataWithBytes:&ctrlByte length:1]];
     }
 }
 
 - (void)deleteBackward {
-    [self.terminal.webView evaluateJavaScript:@"exports.scrollToBottom?.()" completionHandler:nil];
-    [self insertText:@"\x7f"];
+    self.markedText = nil;
+    int mods = [self consumeModifierFlags];
+    if (mods & 2) {
+        [self sendRawText:@"\x1b\x7f"];
+    } else if (mods & 4) {
+        [self sendRawText:@"\x08"];
+    } else {
+        [self sendRawText:@"\x7f"];
+    }
 }
 
 - (BOOL)hasText {
@@ -639,10 +754,6 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
         [self insertControlChar:[key characterAtIndex:0]];
     }
 }
-
-static const char *alphabet = "abcdefghijklmnopqrstuvwxyz";
-static const char *controlKeys = "abcdefghijklmnopqrstuvwxyz@^26-=[]\\ ";
-static const char *metaKeys = "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./";
 
 - (NSArray<UIKeyCommand *> *)keyCommands {
     if (_keyCommands != nil)

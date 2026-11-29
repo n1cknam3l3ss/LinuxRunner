@@ -36,7 +36,7 @@ struct tty *tty_alloc(struct tty_driver *driver, int type, int num) {
     tty->fg_group = 0;
     list_init(&tty->fds);
 
-    tty->termios.iflags = ICRNL_ | IXON_;
+    tty->termios.iflags = ICRNL_ | IXON_ | IUTF8_;
     tty->termios.oflags = OPOST_ | ONLCR_;
     // Linux tty_std_termios: B38400 | CS8 | CREAD | HUPCL. A speed of B0 means
     // "hang up" to programs that check it (cfgetospeed), and CS5 is 5-bit data.
@@ -304,10 +304,28 @@ ssize_t tty_input(struct tty *tty, const char *input, size_t size, bool blocking
                 }
                 if (!(lflags & ECHO_))
                     echo = false;
-                for (int i = 0; i < count; i++) {
+                for (int i = 0; i < count && tty->bufsize > 0; i++) {
                     // don't delete past a flag
                     if (tty->buf_flag[tty->bufsize - 1])
                         break;
+                    if (iflags & IUTF8_ && ((unsigned char) tty->buf[tty->bufsize - 1] & 0xC0) == 0x80) {
+                        // Pop one full UTF-8 character (continuation bytes 10xxxxxx + lead byte 11xxxxxx)
+                        // and echo a single visual backspace for it.
+                        dword_t erased = 0;
+                        while (tty->bufsize > 0 && !tty->buf_flag[tty->bufsize - 1] &&
+                               ((unsigned char) tty->buf[tty->bufsize - 1] & 0xC0) == 0x80 &&
+                               erased < 3) {
+                            tty->bufsize--;
+                            erased++;
+                        }
+                        if (tty->bufsize > 0 && !tty->buf_flag[tty->bufsize - 1] &&
+                            ((unsigned char) tty->buf[tty->bufsize - 1] & 0xC0) == 0xC0) {
+                            tty->bufsize--;
+                        }
+                        if (echo)
+                            tty_echo(tty, "\b \b", 3);
+                        continue;
+                    }
                     tty->bufsize--;
                     if (echo) {
                         tty_echo(tty, "\b \b", 3);

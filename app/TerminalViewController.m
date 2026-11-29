@@ -64,6 +64,16 @@
 @property int runnerLaunchError;
 @property (nonatomic) BOOL hasExternalKeyboard;
 
+@property (nonatomic) BOOL fnMode;
+@property (nonatomic) UIStackView *normalKeyGrid;
+@property (nonatomic) UIStackView *fnKeyGrid;
+@property (nonatomic) UIButton *normalCtrlKey;
+@property (nonatomic) UIButton *normalAltKey;
+@property (nonatomic) UIButton *normalShiftKey;
+@property (nonatomic) UIButton *fnCtrlKey;
+@property (nonatomic) UIButton *fnAltKey;
+@property (nonatomic) UIButton *fnShiftKey;
+
 @end
 
 @implementation TerminalViewController
@@ -584,71 +594,219 @@ session_failed:
     self.barButtonWidth.constant = buttonWidth;
 }
 
-// LinuxRunner's terminal keys (replaces iSH's bar): the classic two rows,
-//   ESC  /  -  HOME  ^  END  PGUP  ~  clipboard
-//   TAB CTRL ALT  <   v   >  PGDN  |  hide
-// plain labels on black; Ctrl and Alt latch for the next key and turn blue.
-- (UIView *)linuxKeyBar {
-    static const void *key = &key;
-    UIView *bar = objc_getAssociatedObject(self, key);
-    if (bar) return bar;
-    bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 92)];
-    bar.backgroundColor = UIColor.blackColor; bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    UIStackView *grid = [UIStackView new]; grid.axis = UILayoutConstraintAxisVertical; grid.distribution = UIStackViewDistributionFillEqually; grid.translatesAutoresizingMaskIntoConstraints = NO;
-    [bar addSubview:grid];
-    [NSLayoutConstraint activateConstraints:@[[grid.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:2], [grid.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-2], [grid.topAnchor constraintEqualToAnchor:bar.topAnchor constant:2], [grid.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-2]]];
-    NSArray *rows = @[@[@"ESC", @"/", @"-", @"HOME", @"↑", @"END", @"PGUP", @"~", @"CLIP"], @[@"TAB", @"CTRL", @"ALT", @"←", @"↓", @"→", @"PGDN", @"|", @"HIDE"]];
+// LinuxRunner's terminal keys (replaces iSH's bar): two switchable 9x2 rows,
+//   Normal: ESC  SHIFT  HOME   ↑    END   PGUP   NL     FN    CLIP
+//           TAB  CTRL   ALT    ←     ↓     →    PGDN   ⟳     HIDE
+//   FN:     F1    F2    F3    F4    F5    F6   SHIFT   FN    CLIP
+//           F7    F8    F9    F10   F11   F12  CTRL   ALT    HIDE
+// Ctrl, Alt, Shift latch for the next key and turn blue; FN toggles F1-F12.
+- (UIStackView *)buildKeyGridWithRows:(NSArray<NSArray<NSString *> *> *)rows
+                                 isFn:(BOOL)isFn
+                              ctrlOut:(UIButton **)ctrlOut
+                               altOut:(UIButton **)altOut
+                             shiftOut:(UIButton **)shiftOut {
+    UIStackView *grid = [UIStackView new];
+    grid.axis = UILayoutConstraintAxisVertical;
+    grid.distribution = UIStackViewDistributionFillEqually;
+    grid.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
     for (NSArray *row in rows) {
-        UIStackView *line = [UIStackView new]; line.distribution = UIStackViewDistributionFillEqually; [grid addArrangedSubview:line];
+        UIStackView *line = [UIStackView new];
+        line.distribution = UIStackViewDistributionFillEqually;
+        [grid addArrangedSubview:line];
         for (NSString *label in row) {
             UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-            b.tintColor = UIColor.whiteColor; b.layer.cornerRadius = 8;
-            if ([label isEqualToString:@"CLIP"] || [label isEqualToString:@"HIDE"]) {
+            b.tintColor = UIColor.whiteColor;
+            b.layer.cornerRadius = 8;
+            if ([label isEqualToString:@"CLIP"] || [label isEqualToString:@"HIDE"] || [label isEqualToString:@"REDRAW"]) {
                 BOOL clip = [label isEqualToString:@"CLIP"];
-                [b setImage:[UIImage systemImageNamed:clip ? @"doc.on.clipboard" : @"keyboard.chevron.compact.down" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
-                b.accessibilityLabel = clip ? @"Clipboard" : @"Hide Keyboard";
+                BOOL redraw = [label isEqualToString:@"REDRAW"];
+                NSString *sym = clip ? @"doc.on.clipboard" : (redraw ? @"arrow.clockwise" : @"keyboard.chevron.compact.down");
+                [b setImage:[UIImage systemImageNamed:sym withConfiguration:symCfg] forState:UIControlStateNormal];
+                b.accessibilityLabel = clip ? @"Clipboard" : (redraw ? @"Redraw Terminal" : @"Hide Keyboard");
+                b.accessibilityIdentifier = [@"Term " stringByAppendingString:label];
                 if (clip) {
                     __weak typeof(self) weak = self;
                     b.menu = [UIMenu menuWithTitle:@"" children:@[
                         [UIAction actionWithTitle:@"Paste" image:[UIImage systemImageNamed:@"doc.on.clipboard"] identifier:nil handler:^(UIAction *a) { [weak.termView paste:nil]; }],
                         [UIAction actionWithTitle:@"Copy Selection" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a) { [weak.termView copy:nil]; }]]];
                     b.showsMenuAsPrimaryAction = YES;
-                } else [b addTarget:self action:@selector(hideKeyboard:) forControlEvents:UIControlEventTouchUpInside];
-                [line addArrangedSubview:b]; continue;
+                } else if (redraw) {
+                    [b addTarget:self action:@selector(redrawTerminal:) forControlEvents:UIControlEventTouchUpInside];
+                } else {
+                    [b addTarget:self action:@selector(hideKeyboard:) forControlEvents:UIControlEventTouchUpInside];
+                }
+                [line addArrangedSubview:b];
+                continue;
             }
             [b setTitle:label forState:UIControlStateNormal];
-            b.titleLabel.font = [UIFont systemFontOfSize:label.length > 3 ? 13 : label.length > 2 ? 14 : 17 weight:UIFontWeightSemibold];
-            b.titleLabel.adjustsFontSizeToFitWidth = YES; b.titleLabel.minimumScaleFactor = 0.7;
+            CGFloat fontSize = label.length >= 5 ? 12 : (label.length > 3 ? 13 : (label.length > 2 ? 14 : 17));
+            b.titleLabel.font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
+            b.titleLabel.adjustsFontSizeToFitWidth = YES;
+            b.titleLabel.minimumScaleFactor = 0.65;
             [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
             [b setTitleColor:UIColor.systemBlueColor forState:UIControlStateSelected];
             b.accessibilityIdentifier = [@"Term " stringByAppendingString:label];
             [b addTarget:self action:@selector(linuxKey:) forControlEvents:UIControlEventTouchUpInside];
-            if ([label isEqualToString:@"CTRL"]) self.termView.controlKey = b;
-            if ([label isEqualToString:@"ALT"]) self.termView.altKey = b;
+            if ([label isEqualToString:@"CTRL"] && ctrlOut) *ctrlOut = b;
+            if ([label isEqualToString:@"ALT"] && altOut) *altOut = b;
+            if ([label isEqualToString:@"SHIFT"] && shiftOut) *shiftOut = b;
+            if ([label isEqualToString:@"FN"] && isFn) b.selected = YES;
             [line addArrangedSubview:b];
         }
     }
+    return grid;
+}
+
+- (UIView *)linuxKeyBar {
+    static const void *key = &key;
+    UIView *bar = objc_getAssociatedObject(self, key);
+    if (bar) return bar;
+    bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 92)];
+    bar.backgroundColor = UIColor.blackColor;
+    bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+    NSArray *normalRows = @[
+        @[@"ESC", @"SHIFT", @"HOME", @"↑", @"END", @"PGUP", @"NL", @"FN", @"CLIP"],
+        @[@"TAB", @"CTRL", @"ALT", @"←", @"↓", @"→", @"PGDN", @"REDRAW", @"HIDE"]
+    ];
+    NSArray *fnRows = @[
+        @[@"F1", @"F2", @"F3", @"F4", @"F5", @"F6", @"SHIFT", @"FN", @"CLIP"],
+        @[@"F7", @"F8", @"F9", @"F10", @"F11", @"F12", @"CTRL", @"ALT", @"HIDE"]
+    ];
+
+    UIButton *nCtrl = nil, *nAlt = nil, *nShift = nil;
+    UIButton *fCtrl = nil, *fAlt = nil, *fShift = nil;
+    self.normalKeyGrid = [self buildKeyGridWithRows:normalRows isFn:NO ctrlOut:&nCtrl altOut:&nAlt shiftOut:&nShift];
+    self.fnKeyGrid = [self buildKeyGridWithRows:fnRows isFn:YES ctrlOut:&fCtrl altOut:&fAlt shiftOut:&fShift];
+    self.normalCtrlKey = nCtrl; self.normalAltKey = nAlt; self.normalShiftKey = nShift;
+    self.fnCtrlKey = fCtrl; self.fnAltKey = fAlt; self.fnShiftKey = fShift;
+
+    self.fnKeyGrid.hidden = YES;
+    self.fnMode = NO;
+    self.termView.controlKey = self.normalCtrlKey;
+    self.termView.altKey = self.normalAltKey;
+    self.termView.shiftKey = self.normalShiftKey;
+
+    for (UIView *grid in @[self.normalKeyGrid, self.fnKeyGrid]) {
+        [bar addSubview:grid];
+        [NSLayoutConstraint activateConstraints:@[
+            [grid.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:2],
+            [grid.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-2],
+            [grid.topAnchor constraintEqualToAnchor:bar.topAnchor constant:2],
+            [grid.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-2],
+        ]];
+    }
+
     objc_setAssociatedObject(self, key, bar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return bar;
 }
+
+- (void)toggleFnMode {
+    BOOL next = !self.fnMode;
+    BOOL ctrlSelected = self.termView.controlKey.selected;
+    BOOL altSelected = self.termView.altKey.selected;
+    BOOL shiftSelected = self.termView.shiftKey.selected;
+
+    self.fnMode = next;
+    self.normalKeyGrid.hidden = next;
+    self.fnKeyGrid.hidden = !next;
+
+    self.termView.controlKey = next ? self.fnCtrlKey : self.normalCtrlKey;
+    self.termView.altKey = next ? self.fnAltKey : self.normalAltKey;
+    self.termView.shiftKey = next ? self.fnShiftKey : self.normalShiftKey;
+
+    self.termView.controlKey.selected = ctrlSelected;
+    self.termView.altKey.selected = altSelected;
+    self.termView.shiftKey.selected = shiftSelected;
+}
+
+- (void)redrawTerminal:(id)sender {
+    [self.termView.terminal.webView evaluateJavaScript:@"exports.forceResync?.()" completionHandler:nil];
+}
+
 - (void)linuxKey:(UIButton *)button {
     NSString *label = [button titleForState:UIControlStateNormal];
-    if ([label isEqualToString:@"CTRL"] || [label isEqualToString:@"ALT"]) {
+    if ([label isEqualToString:@"CTRL"] || [label isEqualToString:@"ALT"] || [label isEqualToString:@"SHIFT"]) {
         button.selected = !button.selected;   // blue label while latched; cleared after one key
         return;
     }
-    NSDictionary *sequences = @{@"ESC": @"\x1b", @"TAB": @"\t", @"HOME": @"\x1b[H", @"END": @"\x1b[F", @"PGUP": @"\x1b[5~", @"PGDN": @"\x1b[6~"};
-    if ([label isEqualToString:@"↑"]) [self pressKey:[self.terminal arrow:'A']];
-    else if ([label isEqualToString:@"↓"]) [self pressKey:[self.terminal arrow:'B']];
-    else if ([label isEqualToString:@"←"]) [self pressKey:[self.terminal arrow:'D']];
-    else if ([label isEqualToString:@"→"]) [self pressKey:[self.terminal arrow:'C']];
-    else if (sequences[label]) {
-        if (![label isEqualToString:@"PGUP"] && ![label isEqualToString:@"PGDN"]) {
-            [self.termView.terminal.webView evaluateJavaScript:@"exports.scrollToBottom?.()" completionHandler:nil];
-        }
-        [self.terminal sendInput:[sequences[label] dataUsingEncoding:NSUTF8StringEncoding]];
+    if ([label isEqualToString:@"FN"]) {
+        [self toggleFnMode];
+        return;
     }
-    else [self pressKey:label];   // "/", "-", "~", "|": through Ctrl/Alt latches like typed text
+
+    int mods = [self.termView consumeModifierFlags];
+    BOOL shift = (mods & 1) != 0;
+    BOOL alt = (mods & 2) != 0;
+    int modParam = mods ? (mods + 1) : 0;
+
+    if ([label isEqualToString:@"ESC"]) {
+        [self.termView sendRawText:alt ? @"\x1b\x1b" : @"\x1b"];
+        return;
+    }
+    if ([label isEqualToString:@"TAB"]) {
+        NSString *seq = shift ? (alt ? @"\x1b\x1b[Z" : @"\x1b[Z") : (alt ? @"\x1b\t" : @"\t");
+        [self.termView sendRawText:seq];
+        return;
+    }
+    if ([label isEqualToString:@"NL"]) {
+        NSString *seq = alt ? @"\x1b\r" : @"\x1b[13;2u";
+        [self.termView sendRawText:seq];
+        return;
+    }
+
+    NSDictionary *arrows = @{@"↑": @"A", @"↓": @"B", @"→": @"C", @"←": @"D"};
+    if (arrows[label]) {
+        char dir = (char)[arrows[label] characterAtIndex:0];
+        NSString *seq = modParam > 0
+            ? [NSString stringWithFormat:@"\x1b[1;%d%c", modParam, dir]
+            : [self.terminal arrow:dir];
+        [self.termView sendRawText:seq];
+        return;
+    }
+
+    NSDictionary *homeEnd = @{@"HOME": @"H", @"END": @"F"};
+    if (homeEnd[label]) {
+        char code = (char)[homeEnd[label] characterAtIndex:0];
+        NSString *seq = modParam > 0
+            ? [NSString stringWithFormat:@"\x1b[1;%d%c", modParam, code]
+            : [NSString stringWithFormat:@"\x1b[%c", code];
+        [self.termView sendRawText:seq];
+        return;
+    }
+
+    NSDictionary *pages = @{@"PGUP": @5, @"PGDN": @6};
+    if (pages[label]) {
+        int code = [pages[label] intValue];
+        NSString *seq = modParam > 0
+            ? [NSString stringWithFormat:@"\x1b[%d;%d~", code, modParam]
+            : [NSString stringWithFormat:@"\x1b[%d~", code];
+        [self.termView sendRawTextWithoutScroll:seq];
+        return;
+    }
+
+    NSDictionary *ss3FKeys = @{@"F1": @"P", @"F2": @"Q", @"F3": @"R", @"F4": @"S"};
+    if (ss3FKeys[label]) {
+        char code = (char)[ss3FKeys[label] characterAtIndex:0];
+        NSString *seq = modParam > 0
+            ? [NSString stringWithFormat:@"\x1b[1;%d%c", modParam, code]
+            : [NSString stringWithFormat:@"\x1bO%c", code];
+        [self.termView sendRawText:seq];
+        return;
+    }
+
+    NSDictionary *csiFKeys = @{@"F5": @15, @"F6": @17, @"F7": @18, @"F8": @19, @"F9": @20, @"F10": @21, @"F11": @23, @"F12": @24};
+    if (csiFKeys[label]) {
+        int code = [csiFKeys[label] intValue];
+        NSString *seq = modParam > 0
+            ? [NSString stringWithFormat:@"\x1b[%d;%d~", code, modParam]
+            : [NSString stringWithFormat:@"\x1b[%d~", code];
+        [self.termView sendRawText:seq];
+        return;
+    }
+
+    [self pressKey:label];
 }
 - (void)hideKeyboard:(id)sender { [self.termView resignFirstResponder]; }
 - (IBAction)pressEscape:(id)sender {

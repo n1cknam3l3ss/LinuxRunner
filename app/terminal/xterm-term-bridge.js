@@ -22,12 +22,13 @@
         updateStyle() {},
         getCharacterSize: () => [0, 0],
         clearScrollback() {},
+        forceResync() {},
         setUserGesture() {},
         setAccessibilityEnabled() {},
     };
 
     const terminalElement = document.getElementById('terminal');
-    const { Terminal, FitAddon, WebLinksAddon, LigaturesAddon } = window.xtermModules || {};
+    const { Terminal, FitAddon, WebLinksAddon, LigaturesAddon, UnicodeGraphemesAddon } = window.xtermModules || {};
     const { CanvasAddon } = window.CanvasAddon || {};
     if (!Terminal || !FitAddon || !WebLinksAddon || !LigaturesAddon) {
         window.__terminalBootstrapLog?.('terminal xterm modules were not loaded');
@@ -89,6 +90,8 @@
     await loadConfiguredFont(styleState);
 
     let resizeFrame = null;
+    let resizeSettleTimer = null;
+    let sentInitialResize = false;
     let pendingScrollSync = false;
     let lastNativeScrollHeight;
     let lastNativeScrollTop;
@@ -132,6 +135,7 @@
         syncApplicationCursor();
     });
     term.onResize(() => {
+        sentInitialResize = true;
         native.resize();
         scheduleScrollSync();
     });
@@ -141,37 +145,72 @@
 
     term.open(terminalElement);
     installNativeFocusAdapter();
+    installUnicodeGraphemes();
     installLigatures();
     disableWebTextInput();
     installFocusBridge();
-    fitAddon.fit();
+    fitTerminal(true);
     syncApplicationCursor();
     scheduleScrollSync();
 
     // ── Resize handling ──────────────────────────────────────────────────────
-    function fitTerminal() {
-        if (resizeFrame !== null)
-            return;
-        resizeFrame = requestAnimationFrame(() => {
-            resizeFrame = null;
-            fitAddon.fit();
-            // Resizing viewport (e.g. keyboard opening) should keep user at the bottom prompt
+    function performFit(forceNotify) {
+        const buffer = term.buffer.active;
+        const wasNearBottom = buffer.viewportY >= Math.max(0, buffer.baseY - 2);
+        const prevCols = term.cols;
+        const prevRows = term.rows;
+        fitAddon.fit();
+        if (wasNearBottom)
             term.scrollToBottom();
-            // The glyph atlas is built for the pixel density seen when the
-            // terminal opened (1x while the web view was still offscreen);
-            // WKWebView sends no DPR change, so rebuild it when the density
-            // differs from the one the atlas was drawn at.
-            if (window.devicePixelRatio !== fitTerminal.atlasRatio) {
-                fitTerminal.atlasRatio = window.devicePixelRatio;
-                term.clearTextureAtlas?.();
-                term.refresh(0, term.rows - 1);
-            }
+        // The glyph atlas is built for the pixel density seen when the
+        // terminal opened (1x while the web view was still offscreen);
+        // WKWebView sends no DPR change, so rebuild it when the density
+        // differs from the one the atlas was drawn at.
+        if (window.devicePixelRatio !== fitTerminal.atlasRatio) {
+            fitTerminal.atlasRatio = window.devicePixelRatio;
+            term.clearTextureAtlas?.();
+            term.refresh(0, term.rows - 1);
+        }
+        const resized = term.cols !== prevCols || term.rows !== prevRows;
+        if (forceNotify) {
+            sentInitialResize = true;
+            native.resize(true);
+        } else if (!sentInitialResize && !resized) {
+            sentInitialResize = true;
             native.resize();
-            scheduleScrollSync();
-        });
+        }
+        scheduleScrollSync();
     }
 
-    const ro = new ResizeObserver(() => fitTerminal());
+    function fitTerminal(immediate = false) {
+        if (immediate) {
+            clearTimeout(resizeSettleTimer);
+            resizeSettleTimer = null;
+            if (resizeFrame !== null) {
+                cancelAnimationFrame(resizeFrame);
+                resizeFrame = null;
+            }
+            resizeFrame = requestAnimationFrame(() => {
+                resizeFrame = null;
+                performFit(false);
+            });
+            return;
+        }
+        // Keyboard animations change container height across multiple frames;
+        // wait briefly for geometry to settle so TUI apps receive one clean SIGWINCH.
+        clearTimeout(resizeSettleTimer);
+        resizeSettleTimer = setTimeout(() => {
+            resizeSettleTimer = null;
+            if (resizeFrame !== null)
+                return;
+            resizeFrame = requestAnimationFrame(() => {
+                resizeFrame = null;
+                performFit(false);
+            });
+        }, 70);
+    }
+
+    const ro = new ResizeObserver(() => fitTerminal(false));
     ro.observe(terminalElement);
 
     // ── Exports (native → JS) ────────────────────────────────────────────────
@@ -223,8 +262,11 @@
             }
         },
         scrollToBottom() {
-            term.scrollToBottom();
-            scheduleScrollSync();
+            const buffer = term.buffer.active;
+            if (buffer.viewportY !== buffer.baseY) {
+                term.scrollToBottom();
+                scheduleScrollSync();
+            }
         },
         newScrollTop(top) {
             if (!Number.isFinite(top))
@@ -255,7 +297,7 @@
             term.options.cursorStyle = cursorStyleForXterm(styleState.cursorShape);
             term.options.theme = themeForXterm(styleState);
 
-            fitTerminal();
+            fitTerminal(true);
             term.refresh(0, term.rows - 1);
             scheduleScrollSync();
         },
@@ -268,13 +310,29 @@
             term.scrollToBottom();
             scheduleScrollSync();
         },
+        forceResync() {
+            clearTimeout(resizeSettleTimer);
+            resizeSettleTimer = null;
+            if (resizeFrame !== null) {
+                cancelAnimationFrame(resizeFrame);
+                resizeFrame = null;
+            }
+            window.exports.clearSelection();
+            fitTerminal.atlasRatio = window.devicePixelRatio;
+            term.clearTextureAtlas?.();
+            fitAddon.fit();
+            term.scrollToBottom();
+            term.refresh(0, term.rows - 1);
+            syncScroll();
+            native.resize(true);
+        },
         setUserGesture() {},
         setAccessibilityEnabled() {},
     };
 
     // ── Signal ready ─────────────────────────────────────────────────────────
     setXtermAppActive(true);
-    fitTerminal();
+    fitTerminal(true);
     native.load();
     native.syncFocus();
 
@@ -389,6 +447,16 @@
         }, {capture: true});
         terminalElement.addEventListener('focus', () => native.syncFocus());
         terminalElement.addEventListener('blur', () => native.syncFocus());
+    }
+
+    function installUnicodeGraphemes() {
+        if (!UnicodeGraphemesAddon)
+            return;
+        try {
+            term.loadAddon(new UnicodeGraphemesAddon());
+        } catch (error) {
+            native.log(`terminal unicode addon failed: ${error?.stack || error}`);
+        }
     }
 
     function installLigatures() {

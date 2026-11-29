@@ -208,7 +208,8 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
             return;
         [self sendInput:data];
     } else if ([message.name isEqualToString:@"resize"]) {
-        [self syncWindowSize];
+        BOOL force = [message.body isKindOfClass:NSNumber.class] && [message.body boolValue];
+        [self syncWindowSizeForce:force];
     } else if ([message.name isEqualToString:@"propUpdate"]) {
         if (![message.body isKindOfClass:NSArray.class])
             return;
@@ -222,6 +223,14 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 }
 
 - (void)syncWindowSize {
+    [self syncWindowSizeForce:NO];
+}
+
+- (void)forceSyncWindowSize {
+    [self syncWindowSizeForce:YES];
+}
+
+- (void)syncWindowSizeForce:(BOOL)force {
     NSUInteger requestID;
     @synchronized (self) {
         requestID = ++_windowSizeRequestID;
@@ -239,7 +248,7 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
             tty = self->_tty;
             if (cols <= 0 || rows <= 0 || tty == NULL)
                 return;
-            if (cols == self->_lastWindowCols && rows == self->_lastWindowRows)
+            if (!force && cols == self->_lastWindowCols && rows == self->_lastWindowRows)
                 return;
             self->_lastWindowCols = cols;
             self->_lastWindowRows = rows;

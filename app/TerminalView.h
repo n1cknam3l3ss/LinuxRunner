@@ -27,7 +27,15 @@ enum OverrideAppearance {
 @property (weak) IBOutlet UIInputView *inputAccessoryView;
 @property (weak) IBOutlet UIButton *controlKey;
 @property (weak, nullable) UIButton *altKey;   // latched Alt: next character is sent with an ESC prefix
+@property (weak, nullable) UIButton *shiftKey; // latched Shift: modifies next character/key
 
 @property (nonatomic) Terminal *terminal;
+
+/// Bitmask (1=Shift, 2=Alt, 4=Ctrl) of currently active/latched bar modifiers, clearing non-held latches.
+- (int)consumeModifierFlags;
+/// Sends text verbatim (without newline->CR conversion or modifier latching).
+- (void)sendRawText:(NSString *)text;
+/// Sends text verbatim without forcing scrollToBottom (for PgUp/PgDn).
+- (void)sendRawTextWithoutScroll:(NSString *)text;
 
 @end

@@ -26,6 +26,7 @@ struct tty;
 - (int)sendOutput:(const void *)buf length:(int)len;
 - (void)sendInput:(NSData *)input;
 
+- (void)forceSyncWindowSize;
 - (NSString *)arrow:(char)direction;
 
 // Make this terminal no longer be the singleton terminal with its type and number. Will happen eventually if all references go away, but sometimes you want it to happen now.
