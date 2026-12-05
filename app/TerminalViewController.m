@@ -74,6 +74,9 @@
 @property (nonatomic) UIButton *fnAltKey;
 @property (nonatomic) UIButton *fnShiftKey;
 
+@property (nonatomic) UIView *persistentKeyBar;
+@property (nonatomic) NSLayoutConstraint *persistentKeyBarHeight;
+
 @end
 
 @implementation TerminalViewController
@@ -81,9 +84,27 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
 
+    // Keep the Linux key bar on screen even when the software keyboard is
+    // dismissed: it is a normal subview pinned above the keyboard layout
+    // guide, not an input accessory view (which only exists while the
+    // keyboard is up). PGUP/PGDN and the modifier keys stay reachable.
     if (@available(iOS 15.0, *)) {
+        self.termView.inputAccessoryView = nil;
         self.bottomConstraint.active = NO;
-        [self.termView.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor].active = YES;
+
+        self.persistentKeyBar = [self linuxKeyBar];
+        self.persistentKeyBar.translatesAutoresizingMaskIntoConstraints = NO;
+        self.persistentKeyBar.autoresizingMask = UIViewAutoresizingNone;
+        [self.view addSubview:self.persistentKeyBar];
+
+        self.persistentKeyBarHeight = [self.persistentKeyBar.heightAnchor constraintEqualToConstant:92];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.persistentKeyBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [self.persistentKeyBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [self.persistentKeyBar.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor],
+            self.persistentKeyBarHeight,
+            [self.termView.bottomAnchor constraintEqualToAnchor:self.persistentKeyBar.topAnchor],
+        ]];
     }
 
 #if !ISH_LINUX
@@ -448,18 +469,27 @@ session_failed:
             control.tintColor = tintColor;
         }
     }];
-    UIView *oldBarView = self.termView.inputAccessoryView;
-    if (UserPreferences.shared.hideExtraKeysWithExternalKeyboard && self.hasExternalKeyboard) {
-        self.termView.inputAccessoryView = nil;
+    BOOL hideExtraKeys = UserPreferences.shared.hideExtraKeysWithExternalKeyboard && self.hasExternalKeyboard;
+    if (@available(iOS 15.0, *)) {
+        // The bar is a persistent subview now; collapse it (rather than moving
+        // it into the keyboard accessory view) when an external keyboard is in
+        // use and the preference asks for the extra room.
+        CGFloat height = hideExtraKeys ? 0 : 92;
+        if (self.persistentKeyBarHeight.constant != height) {
+            self.persistentKeyBarHeight.constant = height;
+            self.persistentKeyBar.hidden = hideExtraKeys;
+            [self.view setNeedsLayout];
+        }
     } else {
-        self.termView.inputAccessoryView = self.linuxKeyBar;
-    }
-    if (self.termView.inputAccessoryView != oldBarView && self.termView.isFirstResponder) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.ignoreKeyboardMotion = YES; // avoid infinite recursion
-            [self.termView reloadInputViews];
-            self.ignoreKeyboardMotion = NO;
-        });
+        UIView *oldBarView = self.termView.inputAccessoryView;
+        self.termView.inputAccessoryView = hideExtraKeys ? nil : self.linuxKeyBar;
+        if (self.termView.inputAccessoryView != oldBarView && self.termView.isFirstResponder) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.ignoreKeyboardMotion = YES; // avoid infinite recursion
+                [self.termView reloadInputViews];
+                self.ignoreKeyboardMotion = NO;
+            });
+        }
     }
 }
 - (void)_updateStyleAnimated {
